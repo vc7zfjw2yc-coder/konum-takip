@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Konum Takip</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#0d1416;--card:#16222a;--ink:#eceff1;--sub:#90a4ae;--teal:#0b5d63;--ok:#4dd0a1;--warn:#ffb74d;--red:#e4002b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+#map{position:fixed;inset:0}
+.top{position:fixed;top:max(12px,env(safe-area-inset-top));left:12px;right:12px;display:flex;gap:8px;align-items:center;z-index:500;pointer-events:none}
+.pill{pointer-events:auto;background:rgba(13,20,22,.88);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-radius:999px;padding:8px 14px;font-size:14px;display:flex;align-items:center;gap:8px;white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--sub)}
+.dot.on{background:var(--ok);box-shadow:0 0 0 4px rgba(77,208,161,.2)}
+.dot.bad{background:var(--red)}
+.sheet{position:fixed;left:0;right:0;bottom:0;z-index:500;background:var(--card);border-radius:20px 20px 0 0;padding:14px 18px calc(16px + env(safe-area-inset-bottom));box-shadow:0 -8px 30px rgba(0,0,0,.35);max-width:620px;margin:0 auto}
+.grab{width:40px;height:4px;border-radius:4px;background:#2c3a42;margin:0 auto 12px}
+h1{font-size:22px;margin:0;line-height:1.15}
+.when{color:var(--sub);font-size:15px;margin-top:2px}
+.warn{display:none;margin-top:10px;background:rgba(255,183,77,.12);color:var(--warn);border-radius:12px;padding:10px 12px;font-size:14px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:14px}
+.stat{background:#0f191e;border-radius:12px;padding:10px}
+.stat b{display:block;font-size:19px;white-space:nowrap}
+.stat span{color:var(--sub);font-size:12px}
+.row{display:flex;gap:8px;margin-top:12px}
+.btn{flex:1;min-height:46px;border:0;border-radius:12px;background:var(--teal);color:#fff;font:600 15px/1 inherit;font-family:inherit;display:flex;align-items:center;justify-content:center;text-decoration:none;cursor:pointer}
+.btn.alt{background:#22313a}
+.btn:focus-visible{outline:2px solid var(--ok);outline-offset:2px}
+.credit{text-align:center;color:var(--sub);font-size:12px;margin-top:12px}
+.empty{position:fixed;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center;z-index:900;background:var(--bg)}
+.empty div{max-width:420px}
+.me{width:22px;height:22px;border-radius:50%;background:var(--red);border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.4)}
+.me.old{background:#78909c}
+.leaflet-control-attribution{font-size:10px}
+@media (prefers-reduced-motion:no-preference){.dot.on{animation:p 2s infinite}@keyframes p{50%{box-shadow:0 0 0 7px rgba(77,208,161,0)}}}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div class="top"><div class="pill"><span class="dot" id="dot"></span><span id="conn">Bağlanıyor…</span></div></div>
+<div class="sheet">
+  <div class="grab"></div>
+  <h1 id="dev">Konum bekleniyor</h1>
+  <div class="when" id="when">Telefondan ilk konumun gelmesi bekleniyor…</div>
+  <div class="warn" id="warn"></div>
+  <div class="grid">
+    <div class="stat"><b id="bat">–</b><span>Pil</span></div>
+    <div class="stat"><b id="spd">–</b><span>Hız</span></div>
+    <div class="stat"><b id="acc">–</b><span>Doğruluk</span></div>
+  </div>
+  <div class="row">
+    <button class="btn alt" id="center" type="button">Ortala</button>
+    <a class="btn" id="gmaps" href="#" target="_blank" rel="noopener">Google Haritalar'da aç</a>
+  </div>
+  <div class="credit">Design: Ali Kıyak</div>
+</div>
+<div class="empty" id="empty"><div><h1>Link eksik</h1><p class="when">Bu sayfayı, Konum Takip uygulamasındaki “Linki paylaş” ile gönderilen tam linkle açmalısın.</p></div></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+{
+  const $ = id => document.getElementById(id);
+  const params = new URLSearchParams(location.hash.slice(1));
+  const topicId = params.get('t'), keyStr = params.get('k');
+  if (!topicId || !keyStr) { $('empty').style.display = 'flex'; throw new Error('link eksik'); }
+
+  const map = L.map('map', { zoomControl: false }).setView([39, 35], 6);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '© OpenStreetMap'
+  }).addTo(map);
+  const trail = L.polyline([], { color: '#4dd0a1', weight: 4, opacity: .8 }).addTo(map);
+  const circle = L.circle([0, 0], { radius: 0, color: '#e4002b', weight: 1, fillOpacity: .12 }).addTo(map);
+  const icon = L.divIcon({ className: '', html: '<div class="me" id="me"></div>', iconSize: [22, 22], iconAnchor: [11, 11] });
+  let marker = null, last = null, firstFix = true, follow = true;
+
+  map.on('dragstart', () => { follow = false; });
+  $('center').addEventListener('click', () => {
+    follow = true;
+    if (last) map.setView([last.lat, last.lon], Math.max(map.getZoom(), 16));
+  });
+
+  const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), c => c.charCodeAt(0));
+  const keyP = crypto.subtle.importKey('raw', b64(keyStr), 'AES-GCM', false, ['decrypt']);
+
+  async function decrypt(bytes) {
+    const raw = b64(new TextDecoder().decode(bytes).trim());
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, await keyP, raw.slice(12));
+    return JSON.parse(new TextDecoder().decode(plain));
+  }
+
+  function ago(sec) {
+    const s = Math.max(0, Math.round(Date.now() / 1000 - sec));
+    if (s < 60) return 'az önce';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + ' dk önce';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + ' sa ' + (m % 60) + ' dk önce';
+    return Math.floor(h / 24) + ' gün önce';
+  }
+  const clock = sec => new Date(sec * 1000).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+
+  function render(d) {
+    const pts = (d.p || []).filter(p => Array.isArray(p) && p.length >= 4);
+    $('dev').textContent = d.n || 'Telefon';
+    $('bat').textContent = d.b >= 0 ? d.b + '%' + (d.c ? ' ⚡' : '') : '–';
+    if (!pts.length) {
+      $('when').textContent = 'Telefon bağlı ama henüz konum bulamadı (GPS aranıyor).';
+      last = { sent: d.t };
+      tick();
+      return;
+    }
+    const p = pts[pts.length - 1];
+    last = { lat: p[0], lon: p[1], acc: p[2], time: p[3], spd: p[4], sent: d.t };
+    trail.setLatLngs(pts.map(q => [q[0], q[1]]));
+    circle.setLatLng([p[0], p[1]]).setRadius(p[2] || 0);
+    if (!marker) marker = L.marker([p[0], p[1]], { icon }).addTo(map);
+    else marker.setLatLng([p[0], p[1]]);
+    $('acc').textContent = p[2] ? '±' + p[2] + ' m' : '–';
+    $('spd').textContent = p[4] >= 0 ? p[4] + ' km/s' : '–';
+    $('gmaps').href = 'https://www.google.com/maps?q=' + p[0] + ',' + p[1];
+    if (firstFix) { map.setView([p[0], p[1]], 16); firstFix = false; }
+    else if (follow) map.panTo([p[0], p[1]]);
+    tick();
+  }
+
+  function tick() {
+    if (!last) return;
+    const w = $('warn');
+    const stale = Date.now() / 1000 - (last.sent || 0) > 180;
+    if (last.time) {
+      $('when').textContent = 'Konum ' + ago(last.time) + ' · ' + clock(last.time);
+    }
+    const me = document.getElementById('me');
+    if (me) me.classList.toggle('old', stale);
+    if (stale) {
+      w.style.display = 'block';
+      w.textContent = 'Telefon ' + ago(last.sent) + ' son kez gönderdi. İnterneti kapalı, şarjı bitmiş ya da paylaşım durdurulmuş olabilir.';
+    } else if (last.time && Date.now() / 1000 - last.time > 300) {
+      w.style.display = 'block';
+      w.textContent = 'Telefon çevrimiçi ama yeni konum alamıyor (kapalı alanda olabilir). Gösterilen son bilinen konum.';
+    } else {
+      w.style.display = 'none';
+    }
+  }
+  setInterval(tick, 10000);
+
+  function setConn(text, cls) {
+    $('conn').textContent = text;
+    $('dot').className = 'dot' + (cls ? ' ' + cls : '');
+  }
+
+  const client = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', {
+    clientId: 'izle-' + Math.random().toString(16).slice(2, 10),
+    reconnectPeriod: 4000, connectTimeout: 15000, clean: true
+  });
+  client.on('connect', () => {
+    setConn('Canlı', 'on');
+    client.subscribe('aktk/' + topicId, { qos: 1 });
+  });
+  client.on('reconnect', () => setConn('Yeniden bağlanıyor…'));
+  client.on('offline', () => setConn('Bağlantı yok', 'bad'));
+  client.on('error', () => setConn('Bağlantı hatası', 'bad'));
+  client.on('message', async (_t, payload) => {
+    try { render(await decrypt(payload)); }
+    catch (e) { setConn('Şifre çözülemedi – linki kontrol et', 'bad'); }
+  });
+
+  setTimeout(() => {
+    if (!last) $('when').textContent = 'Henüz konum gelmedi. Telefonda Konum Takip açık ve “Başlat”a basılmış mı?';
+  }, 12000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !client.connected) client.reconnect();
+  });
+}
+</script>
+</body>
+</html>
