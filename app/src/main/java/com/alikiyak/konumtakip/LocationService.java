@@ -50,13 +50,19 @@ public class LocationService extends Service implements LocationListener {
     private Handler workHandler;
     private final Handler main = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
-    private MqttClient mqtt;
+    private final MqttClient[] clients = new MqttClient[Config.BROKERS.length];
+    private final java.util.concurrent.atomic.AtomicBoolean busy = new java.util.concurrent.atomic.AtomicBoolean(false);
 
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
             final Location loc = latest;
-            workHandler.post(() -> publish(loc));
+            // Önceki gönderim hâlâ sürüyorsa (yavaş bağlantı) üst üste binmesin
+            if (busy.compareAndSet(false, true)) {
+                workHandler.post(() -> {
+                    try { publish(loc); } finally { busy.set(false); }
+                });
+            }
             main.postDelayed(this, Config.INTERVAL_MS);
         }
     };
@@ -177,31 +183,81 @@ public class LocationService extends Service implements LocationListener {
 
             byte[] payload = encrypt(o.toString().getBytes(StandardCharsets.UTF_8));
 
-            if (mqtt == null) {
-                mqtt = new MqttClient(Config.BROKER, "aktk-" + System.nanoTime(), new MemoryPersistence());
+            // Her sunucuya ayrı ayrı gönder; en az biri başarılıysa izleme sayfası konumu alır
+            StringBuilder ok = new StringBuilder();
+            String lastErr = null;
+            for (int i = 0; i < Config.BROKERS.length; i++) {
+                String err = sendTo(i, payload);
+                if (err == null) {
+                    if (ok.length() > 0) ok.append(", ");
+                    ok.append(Config.BROKER_NAMES[i]);
+                } else {
+                    lastErr = Config.BROKER_NAMES[i] + ": " + err;
+                }
             }
-            if (!mqtt.isConnected()) {
+
+            if (ok.length() > 0) {
+                long now = System.currentTimeMillis();
+                Config.prefs(this).edit().putLong("lastSent", now).apply();
+                setStatus((loc == null ? "Gönderildi, GPS konum arıyor" : "Gönderildi") + " (" + ok + ")");
+                updateNotification("Konum paylaşılıyor · son gönderim "
+                        + android.text.format.DateFormat.format("HH:mm", now));
+            } else {
+                setStatus("Hiçbir sunucuya ulaşılamadı. " + (lastErr == null ? "" : lastErr));
+            }
+        } catch (Exception e) {
+            setStatus("Hata: " + e.getClass().getSimpleName() + " " + e.getMessage());
+        }
+    }
+
+    /** Bir sunucuya gönderir; başarılıysa null, değilse kısa hata metni döner. */
+    private String sendTo(int i, byte[] payload) {
+        MqttClient c = clients[i];
+        if (c != null && c.isConnected()) {
+            try {
+                publishOn(c, payload);
+                return null;
+            } catch (Exception e) {
+                closeQuietly(i);
+            }
+        }
+        String err = null;
+        for (String uri : Config.BROKERS[i]) {
+            MqttClient nc = null;
+            try {
+                nc = new MqttClient(uri, "aktk-" + Long.toHexString(System.nanoTime()), new MemoryPersistence());
                 MqttConnectOptions opt = new MqttConnectOptions();
                 opt.setCleanSession(true);
-                opt.setConnectionTimeout(20);
+                opt.setConnectionTimeout(10);
                 opt.setKeepAliveInterval(120);
-                mqtt.connect(opt);
+                nc.setTimeToWait(10_000L);
+                nc.connect(opt);
+                publishOn(nc, payload);
+                clients[i] = nc;
+                return null;
+            } catch (Exception e) {
+                err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                if (nc != null) {
+                    try { nc.close(); } catch (Exception ignored) { }
+                }
             }
-            MqttMessage m = new MqttMessage(payload);
-            m.setQos(1);
-            m.setRetained(true);
-            mqtt.publish(Config.topic(this), m);
-
-            long now = System.currentTimeMillis();
-            Config.prefs(this).edit().putLong("lastSent", now).apply();
-            setStatus(loc == null ? "Gönderildi (konum henüz bulunamadı)" : "Gönderildi");
-            updateNotification("Konum paylaşılıyor · son gönderim "
-                    + android.text.format.DateFormat.format("HH:mm", now));
-        } catch (Exception e) {
-            setStatus("Gönderilemedi: internet yok olabilir");
-            try { if (mqtt != null && mqtt.isConnected()) mqtt.disconnect(); } catch (Exception ignored) { }
-            mqtt = null;
         }
+        return err;
+    }
+
+    private void publishOn(MqttClient c, byte[] payload) throws Exception {
+        MqttMessage m = new MqttMessage(payload);
+        m.setQos(1);
+        m.setRetained(true);
+        c.publish(Config.topic(this), m);
+    }
+
+    private void closeQuietly(int i) {
+        MqttClient c = clients[i];
+        clients[i] = null;
+        if (c == null) return;
+        try { if (c.isConnected()) c.disconnectForcibly(1000L, 1000L); } catch (Exception ignored) { }
+        try { c.close(); } catch (Exception ignored) { }
     }
 
     private byte[] encrypt(byte[] plain) throws Exception {
@@ -253,9 +309,8 @@ public class LocationService extends Service implements LocationListener {
         running = false;
         main.removeCallbacks(tick);
         if (lm != null) lm.removeUpdates(this);
-        final MqttClient c = mqtt;
         workHandler.post(() -> {
-            try { if (c != null && c.isConnected()) c.disconnect(); } catch (Exception ignored) { }
+            for (int i = 0; i < clients.length; i++) closeQuietly(i);
         });
         worker.quitSafely();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();

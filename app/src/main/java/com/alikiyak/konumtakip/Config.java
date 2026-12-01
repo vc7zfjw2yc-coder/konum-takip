@@ -9,7 +9,17 @@ import java.security.SecureRandom;
 /** Gizli kanal adı ve şifreleme anahtarı. İlk açılışta rastgele üretilir, telefonda saklanır. */
 final class Config {
 
-    static final String BROKER = "ssl://broker.hivemq.com:8883";
+    /**
+     * Üç ayrı ücretsiz sunucu; her biri için sırayla denenecek adresler.
+     * Konum zaten uçtan uca şifreli olduğu için şifresiz port (1883) da güvenli bir yedek.
+     * 443 portu (wss) mobil operatörlerin neredeyse hiç engellemediği porttur.
+     */
+    static final String[][] BROKERS = {
+            {"ssl://broker.emqx.io:8883", "tcp://broker.emqx.io:1883"},
+            {"wss://mqtt.eclipseprojects.io:443/mqtt", "tcp://mqtt.eclipseprojects.io:1883"},
+            {"ssl://broker.hivemq.com:8883", "tcp://broker.hivemq.com:1883"},
+    };
+    static final String[] BROKER_NAMES = {"EMQX", "Eclipse", "HiveMQ"};
     static final String VIEWER_BASE = "https://raw.githack.com/vc7zfjw2yc-coder/konum-takip/main/docs/index.html";
     static final long INTERVAL_MS = 60_000L;   // dakikada bir
     static final int MAX_POINTS = 180;          // son 3 saatlik iz

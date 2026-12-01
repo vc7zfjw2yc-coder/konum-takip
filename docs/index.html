@@ -153,28 +153,49 @@ h1{font-size:22px;margin:0;line-height:1.15}
     $('dot').className = 'dot' + (cls ? ' ' + cls : '');
   }
 
-  const client = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', {
-    clientId: 'izle-' + Math.random().toString(16).slice(2, 10),
-    reconnectPeriod: 4000, connectTimeout: 15000, clean: true
+  // Telefon aynı şifreli konumu üç ayrı ücretsiz sunucuya gönderiyor; hangisi çalışıyorsa oradan alınır
+  const SERVERS = [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://mqtt.eclipseprojects.io:443/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt'
+  ];
+  const up = new Set();
+  let newest = 0, badKey = false;
+
+  function connState() {
+    if (up.size) setConn('Canlı · ' + up.size + '/' + SERVERS.length + ' sunucu', 'on');
+    else setConn('Sunuculara bağlanılıyor…', 'bad');
+  }
+
+  const clients = SERVERS.map((url, i) => {
+    const c = mqtt.connect(url, {
+      clientId: 'izle-' + Math.random().toString(16).slice(2, 10),
+      reconnectPeriod: 5000, connectTimeout: 12000, clean: true
+    });
+    c.on('connect', () => { up.add(i); connState(); c.subscribe('aktk/' + topicId, { qos: 1 }); });
+    c.on('close', () => { up.delete(i); connState(); });
+    c.on('error', () => {});
+    c.on('message', async (_t, payload) => {
+      try {
+        const d = await decrypt(payload);
+        badKey = false;
+        if ((d.t || 0) >= newest) { newest = d.t || 0; render(d); }
+      } catch (e) {
+        if (!last) { badKey = true; setConn('Şifre çözülemedi – linki kontrol et', 'bad'); }
+      }
+    });
+    return c;
   });
-  client.on('connect', () => {
-    setConn('Canlı', 'on');
-    client.subscribe('aktk/' + topicId, { qos: 1 });
-  });
-  client.on('reconnect', () => setConn('Yeniden bağlanıyor…'));
-  client.on('offline', () => setConn('Bağlantı yok', 'bad'));
-  client.on('error', () => setConn('Bağlantı hatası', 'bad'));
-  client.on('message', async (_t, payload) => {
-    try { render(await decrypt(payload)); }
-    catch (e) { setConn('Şifre çözülemedi – linki kontrol et', 'bad'); }
-  });
+  connState();
 
   setTimeout(() => {
-    if (!last) $('when').textContent = 'Henüz konum gelmedi. Telefonda Konum Takip açık ve “Başlat”a basılmış mı?';
-  }, 12000);
+    if (!last) $('when').textContent = up.size
+      ? 'Sunucuya bağlanıldı ama telefondan henüz konum gelmedi. Telefonda Konum Takip açık ve “Başlat”a basılmış mı?'
+      : 'Hiçbir sunucuya bağlanılamadı. Sayfayı yenile ya da Wi-Fi/mobil veriyi değiştirip tekrar dene.';
+  }, 15000);
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !client.connected) client.reconnect();
+    if (document.visibilityState === 'visible') clients.forEach(c => { if (!c.connected) c.reconnect(); });
   });
 }
 </script>
